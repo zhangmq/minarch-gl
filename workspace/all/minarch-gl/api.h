@@ -93,8 +93,8 @@ typedef struct {
     int cpu_speed;
     double cpu_usage;
     int cpu_temp;
-	int gpu_speed;
-	double gpu_usage;
+    int gpu_speed; // MHz, 0 if unavailable
+    double gpu_usage; // percent, -1 if unavailable
     int gpu_temp;
     double jitter;
     int frame_drops;
@@ -241,7 +241,9 @@ enum {
 };
 
 typedef struct GFX_Renderer {
-	void* src;
+	void* src; // NULL when the frame only exists in the GL source texture
+	int src_dirty; // src changed since the GL renderer last uploaded it; set by the frontend, cleared by PLAT_GL_Swap
+	int src_565_p; // pitch in bytes when src is RGB565, 0 when it is tightly packed RGBA8888
 	void* dst;
 	void* blit;
 	double aspect; // 0 for integer, -1 for fullscreen, otherwise aspect ratio, used for SDL2 accelerated scaling
@@ -451,7 +453,7 @@ int GFX_blitButtonGroup(char** hints, int primary, SDL_Surface* dst, int align_r
 void GFX_assetRect(int asset, SDL_Rect* dst_rect);
 void GFX_sizeText(TTF_Font* font, const char* str, int leading, int* w, int* h);
 void GFX_blitText(TTF_Font* font, const char* str, int leading, SDL_Color color, SDL_Surface* dst, SDL_Rect* dst_rect);
-void GFX_setAmbientColor(const void *data, unsigned width, unsigned height, size_t pitch,int mode);
+void GFX_setAmbientColor(const void *data, unsigned width, unsigned height, size_t pitch, int is_rgb565, int mode);
 
 void GFX_ApplyRoundedCorners(SDL_Surface* surface, SDL_Rect* rect, int radius);
 void GFX_ApplyRoundedCorners16(SDL_Surface* surface, SDL_Rect* rect, int radius);
@@ -469,6 +471,7 @@ typedef struct SND_Frame {
 typedef struct {
 	SND_Frame* frames;
 	int frame_count;
+	int input_used;
 } ResampledFrames;
 
 void SND_init(double sample_rate, double frame_rate);
@@ -543,8 +546,7 @@ void PLAT_initLid(void);
 int PLAT_lidChanged(int* state);
 void PLAT_getCPUTemp();
 void PLAT_getCPUSpeed();
-void PLAT_getGPUUsage();
-void PLAT_getGPUSpeed();
+void PLAT_getGPUStats(void);
 void PLAT_getGPUTemp();
 ///////////////////////////////
 
@@ -619,6 +621,9 @@ void PWR_powerOff(int reboot);
 int PWR_isPoweringOff(void);
 
 void PWR_sleep(void);
+// Returns 0 after a normal resume, -1 if the suspend failed, and
+// PWR_DEEPSLEEP_POWEROFF if the power off timeout expired during the suspend.
+#define PWR_DEEPSLEEP_POWEROFF 1
 int PWR_deepSleep(void);
 
 void PWR_requestSleep(void);
@@ -725,7 +730,7 @@ void PLAT_setEffectScale(int scale);
 // final pass MVP only (chain passes run in the core's orientation).
 void PLAT_run_shader_pipeline(unsigned int src_texture, unsigned int orig_texture_src,
 		int frame_w, int frame_h, int final_noflip, int dst_x, int dst_y, int dst_w, int dst_h,
-		float src_tex_w, float src_tex_h, int rotation, int nextui_mode);
+		float src_tex_w, float src_tex_h, int rotation, int nextui_mode, int src_new_pixels);
 // RA gl2_set_projection: mvp = Rz(90*rotation) * ortho(0,1,0,1,-1,1),
 // column-major (glUniformMatrix4fv GL_FALSE). Shared by the direct quad
 // present and the chain final pass.

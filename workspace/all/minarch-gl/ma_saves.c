@@ -5,6 +5,7 @@
 #include <unistd.h>
 
 #include "ma_internal.h"
+#include "ma_audio.h"
 #include "ra_integration.h"
 #include "notification.h"
 
@@ -352,6 +353,7 @@ error:
 	if (state) free(state);
 	if (state_file) fclose(state_file);
 #endif
+	if (success) Audio_discard();
 	fast_forward = was_ff;
 	return success;
 }
@@ -424,11 +426,12 @@ error:
 	return success;
 }
 
-void State_autosave(void) {
+int State_autosave(void) {
 	int last_state_slot = state_slot;
 	state_slot = AUTO_RESUME_SLOT;
-	State_write();
+	int success = State_write();
 	state_slot = last_state_slot;
+	return success;
 }
 // Auto-resume at startup cannot always work in one shot: mupen64plus-next
 // returns false from retro_unserialize until its emulator thread/coroutine has

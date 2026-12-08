@@ -20,7 +20,7 @@ volatile int ma_audio_wrote_frame = 0;
  *
  * Backpressure is the pull rate: the write blocks on a full ring exactly like
  * RA's device write does on its audio thread, so an async core is held to
- * what the user actually hears.  Frame Pacing does not apply here -- it
+ * what the user actually hears.  The blocking-write pacing model does not apply here -- it
  * decides the synchronous path -- which is also why the pull never sets
  * ma_audio_wrote_frame: the frame loop keeps its own timer, and audio is
  * decoupled from it by design (RA short-circuits audio_driver_frame_end() for
@@ -226,23 +226,75 @@ void Audio_onSinkChanged(int device, int watch_event) {
 		SDL_setenv("AUDIODEV", "default", 1);
 }
 
+/* Upstream v6.15.0-pvaibhav.5 moved the sink init / reset plumbing behind
+ * these entry points (minarch.c calls Audio_init, run_frame calls Audio_flush
+ * after core.run, the menu/state loader call Audio_discard, and the core's
+ * SET_AUDIO_CALLBACK path calls Audio_requestReset). */
+/* Upstream #73 coalesces batches from cores that submit one stereo pair per
+ * call (Gambatte): they are held until run_frame() calls Audio_flush() right
+ * after core.run(), so the ring sees one mix call per frame instead of one per
+ * pair.  This is the Classic-mode path only: the Audio (blocking-write) mode
+ * keeps its original direct write, so pvaibhav's batching cannot change its
+ * pacing/latency.  The pull thread (env 22) never touches the buffer. */
+#define AUDIO_PENDING_FRAMES 4096
+static SND_Frame audio_pending[AUDIO_PENDING_FRAMES];
+static size_t audio_pending_count;
+
+static size_t mix_frames(const SND_Frame *frames, size_t count);
+
+void Audio_init(void) {
+	SND_init(core.sample_rate, core.fps);
+	SND_setBlockOnFull(frame_pacing == 1);
+	SND_registerDeviceWatcher(Audio_onSinkChanged);
+}
+
+void Audio_requestReset(void) {
+	resetAudio = true;
+}
+
+static size_t mix_frames(const SND_Frame *frames, size_t count) {
+	if (!async_pulling)
+		SND_setBlockOnFull(frame_pacing == 1);
+	if (use_core_fps || fast_forward)
+		return SND_batchSamples_fixed_rate(frames, count);
+	size_t written = SND_batchSamples(frames, count);
+	/* Only the Audio mode holds this frame to the sound card; Classic drops
+	 * what does not fit and leaves the frame timer as the clock. */
+	if (frame_pacing == 1 && !async_pulling)
+		ma_audio_wrote_frame = 1;
+	return written;
+}
+
+void Audio_flush(void) {
+	if (!audio_pending_count) return;
+	size_t used = mix_frames(audio_pending, audio_pending_count);
+	if (used > audio_pending_count) used = audio_pending_count;
+	audio_pending_count -= used;
+	if (used && audio_pending_count)
+		memmove(audio_pending, audio_pending + used,
+				audio_pending_count * sizeof(audio_pending[0]));
+}
+
+void Audio_discard(void) {
+	/* Drop frames buffered by the coalescer (state load, sleep, reset).
+	 * Audio already written into the device ring is left alone, exactly like
+	 * upstream's Audio_discard(). */
+	audio_pending_count = 0;
+}
+
 void Audio_checkAndResetIfNeeded(void) {
 	if (!resetAudio) return;
 	resetAudio = false;
 	LOG_info("Resetting audio device config! (new state: %s)\n", SDL_getenv("AUDIODEV"));
+	Audio_discard();
 	SND_resetAudio(core.sample_rate, core.fps);
 }
 
 void audio_sample_callback(int16_t left, int16_t right) {
 	if (rewinding && !rewind_ctx.audio) return;
-	if (!fast_forward || ff_audio) {
-		if (use_core_fps || fast_forward) {
-			SND_batchSamples_fixed_rate(&(const SND_Frame){left,right}, 1);
-		}
-		else {
-			SND_batchSamples(&(const SND_Frame){left,right}, 1);
-		}
-	}
+	if (fast_forward && !ff_audio) return;
+	Audio_flush();
+	mix_frames(&(const SND_Frame){left, right}, 1);
 }
 
 /* Per-call cost of the audio path (this is inside retro_run; a headless
@@ -263,61 +315,37 @@ size_t audio_sample_batch_callback(const int16_t *data, size_t frames) {
 		audprof_on = getenv("MINARCH_VIDEO_PROFILE") ? 1 : 0;
 	uint64_t ap_t0 = audprof_on ? audprof_now() : 0;
 	if (rewinding && !rewind_ctx.audio) return frames;
-	// Frame pacing source (Frontend > Frame Pacing):
-	//   Audio   -- the write blocks on a full ring buffer (RA's blocking-write
-	//              convention): the producer is held to the drain rate the user
-	//              actually hears, and pace_frame() adds no timer on top.
-	//   Classic -- upstream minarch's model: the write drops the samples that
-	//              do not fit (api.c break-on-full; its 60%/99% pause
-	//              thresholds stay active) and pace_frame()'s timer sets the
-	//              rate.
-	// Config_syncFrontend pushes the same value into SND_setBlockOnFull the
-	// moment the menu changes it, so a writer already blocked on a full ring
-	// exits at the audio callback's next broadcast. Re-applying it per batch
-	// keeps the two in step after an audio re-init (SND_resetAudio).
-	// The env-22 pull thread owns this decision while it is pulling (it always
-	// blocks), so a core writing from inside its pull callback cannot flip the
-	// flag under it.
-	if (!async_pulling)
-		SND_setBlockOnFull(frame_pacing == 1);
-	if (!fast_forward || ff_audio) {
-		size_t written;
-		if (use_core_fps || fast_forward) {
-			/* Fixed-rate path: resamples to the core's fps and DROPS when
-			 * the ring is full (api.c, "should never happen"). It never
-			 * holds the producer, so it is not a pace: leave
-			 * ma_audio_wrote_frame alone and let pace_frame's timer be the
-			 * clock for this frame (sync_ref = core fps means exactly that
-			 * -- the timer is the reference, audio follows it).
-			 * Marking this as an audio-paced frame is what left
-			 * sync_ref=core unpaced altogether: no block, and the timer
-			 * skipped as "already paced". */
-			written = SND_batchSamples_fixed_rate((const SND_Frame*)data, frames);
-		}
-		else {
-			/* SND_batchSamples: blocks when the pacing is Audio, drops when it
-			 * is Classic. Only the blocking case holds this frame to the
-			 * sound card, so only then may pace_frame skip its timer. */
-			written = SND_batchSamples((const SND_Frame*)data, frames);
-			if (frame_pacing == 1 && !async_pulling)
-				ma_audio_wrote_frame = 1;
-		}
-		if (audprof_on) {
-			uint64_t t = audprof_now();
-			audprof_ns += t - ap_t0;
-			audprof_n++;
-			uint32_t now_ms = (uint32_t)(t / 1000000ull);
-			if (!audprof_last_ms) audprof_last_ms = now_ms;
-			if (now_ms - audprof_last_ms >= 5000) {
-				LOG_info("minarch: audio batch %.2f ms avg over %u calls\n",
-						(double)audprof_ns / 1e6 / (audprof_n ? audprof_n : 1), audprof_n);
-				fflush(stdout);
-				audprof_ns = 0; audprof_n = 0; audprof_last_ms = now_ms;
-			}
-		}
-		return written;
+	if (!frames) return 0;
+	if (fast_forward && !ff_audio) return frames;
+
+	/* Classic only: one stereo pair per call is coalesced until run_frame()
+	 * flushes after core.run().  Audio mode (and the env-22 pull thread) keeps
+	 * the original direct write. */
+	if (frame_pacing == 0 && !fast_forward && frames == 1 && !async_pulling) {
+		if (audio_pending_count == AUDIO_PENDING_FRAMES) Audio_flush();
+		if (audio_pending_count == AUDIO_PENDING_FRAMES) return 0;
+		audio_pending[audio_pending_count++] = (SND_Frame){data[0], data[1]};
+		return 1;
 	}
-	else return frames;
+
+	Audio_flush();
+	if (audio_pending_count) return 0;
+
+	size_t written = mix_frames((const SND_Frame*)data, frames);
+	if (audprof_on) {
+		uint64_t t = audprof_now();
+		audprof_ns += t - ap_t0;
+		audprof_n++;
+		uint32_t now_ms = (uint32_t)(t / 1000000ull);
+		if (!audprof_last_ms) audprof_last_ms = now_ms;
+		if (now_ms - audprof_last_ms >= 5000) {
+			LOG_info("minarch: audio batch %.2f ms avg over %u calls\n",
+					(double)audprof_ns / 1e6 / (audprof_n ? audprof_n : 1), audprof_n);
+			fflush(stdout);
+			audprof_ns = 0; audprof_n = 0; audprof_last_ms = now_ms;
+		}
+	}
+	return written;
 }
 
 /* RETRO_ENVIRONMENT_SET_AUDIO_BUFFER_STATUS_CALLBACK (62): once per frame,

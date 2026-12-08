@@ -10,20 +10,12 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 . "$ROOT/upstream.lock"
 
 CACHE=${CACHE_DIR:-$ROOT/.cache}
-DEST="$CACHE/base/$BASE_SHA"
+SHA=${1:-$BASE_SHA}
+DEST="$CACHE/base/$SHA"
 
 if [ -f "$DEST/workspace/all/minarch/minarch.c" ]; then
 	printf '%s\n' "$DEST"
 	exit 0
-fi
-
-SHA=${1:-$BASE_SHA}
-if [ "$SHA" != "$BASE_SHA" ]; then
-	DEST="$CACHE/base/$SHA"
-	if [ -f "$DEST/workspace/all/minarch/minarch.c" ]; then
-		printf '%s\n' "$DEST"
-		exit 0
-	fi
 fi
 
 TAR="$CACHE/NextUI-$SHA.tar.gz"

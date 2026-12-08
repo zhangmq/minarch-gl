@@ -14,6 +14,13 @@ int shaderResetRequested = 0;
 int s_final_vp_w = 0;
 int s_final_vp_h = 0;
 
+/* Leading chain passes whose target textures still hold what they would
+ * redraw (upstream #73's valid_passes).  Owned here so a shader-pragmas
+ * change (which does not set reloadShaderTextures) can invalidate it. */
+static int valid_passes = 0;
+
+void PLAT_chain_invalidate_passes(void) { valid_passes = 0; }
+
 
 ShaderProgram s_shader_default = {0};
 ShaderProgram s_shader_overlay = {0};
@@ -316,10 +323,15 @@ void runShaderPass(ShaderPass * shader_pass, GLuint src_texture,
 	}
 	glBufferData(GL_ARRAY_BUFFER, sizeof(stream), stream, GL_STREAM_DRAW);
 
-	// Attribute locations are per-program, queried by name on every pass
-	// (RA re-runs gl_glsl_set_coords per draw).
-	GLint posAttrib = glGetAttribLocation(shader_program_handle, "VertexCoord");
-	GLint texAttrib = glGetAttribLocation(shader_program_handle, "TexCoord");
+	// Attribute locations are per-program: query once per linked program and
+	// cache them on the ShaderProgram (upstream #73's GLES2 location cache).
+	if (!shader_program->attribs_cached) {
+		shader_program->a_VertexCoord = glGetAttribLocation(shader_program_handle, "VertexCoord");
+		shader_program->a_TexCoord    = glGetAttribLocation(shader_program_handle, "TexCoord");
+		shader_program->attribs_cached = 1;
+	}
+	GLint posAttrib = shader_program->a_VertexCoord;
+	GLint texAttrib = shader_program->a_TexCoord;
 	if (posAttrib >= 0 && pass_enabled_cnt < 8) {
 		glVertexAttribPointer(posAttrib, 2, GL_FLOAT, GL_FALSE, 0,
 				(const GLvoid*)(8 * sizeof(GLfloat)));
@@ -498,7 +510,18 @@ void runShaderPass(ShaderPass * shader_pass, GLuint src_texture,
 void PLAT_run_shader_pipeline(GLuint src_texture, GLuint orig_texture_src,
 		int frame_w, int frame_h, int final_noflip,
 		int dst_x, int dst_y, int dst_w, int dst_h,
-		float src_tex_w, float src_tex_h, int rotation, int nextui_mode) {
+		float src_tex_w, float src_tex_h, int rotation, int nextui_mode,
+		int src_new_pixels) {
+	/* Upstream #73's pass reuse: when the source texture was not re-uploaded
+	 * and nothing about the pass geometry changed, the leading passes still
+	 * hold exactly what they would redraw.  A pass that reads FrameCount or
+	 * whose target was invalidated forces a redraw from that point on (we
+	 * restart the whole chain, like upstream, because a pass reads its
+	 * predecessor's target). */
+	static int pass_dims[4] = {0, 0, 0, 0};
+	int first_pass = 0;
+	if (reloadShaderTextures) valid_passes = 0;
+
 	int last_w = frame_w, last_h = frame_h;
 	float last_tex_w = src_tex_w, last_tex_h = src_tex_h;
 
@@ -512,6 +535,22 @@ void PLAT_run_shader_pipeline(GLuint src_texture, GLuint orig_texture_src,
 	// FinalViewportSize uniform: the present rect, constant for all passes.
 	s_final_vp_w = dst_w;
 	s_final_vp_h = dst_h;
+
+	{
+		int dims[4] = { frame_w, frame_h, dst_w, dst_h };
+		if (!src_new_pixels && !reloadShaderTextures &&
+				!memcmp(dims, pass_dims, sizeof(dims))) {
+			first_pass = valid_passes;
+			for (int i = 0; i < nrofshaders; i++) {
+				ShaderProgram *p = shaders[i].program;
+				if (shaders[i].target_updated || (p && p->u_FrameCount >= 0)) {
+					first_pass = 0;
+					break;
+				}
+			}
+		}
+		memcpy(pass_dims, dims, sizeof(dims));
+	}
 
 	for (int i = 0; i < nrofshaders; i++) {
 		int src_w = last_w;
@@ -573,16 +612,18 @@ void PLAT_run_shader_pipeline(GLuint src_texture, GLuint orig_texture_src,
 		// (see s_draw_frame_count above): a single-pass shader that reads it
 		// animates in RA too.
 		s_draw_frame_count = frame_count;
-		runShaderPass(
-			&shaders[i],
-			(i == 0) ? src_texture : shaders[i - 1].target_texture,
-			orig_texture_src,
-			&shaders[i].target_texture,
-			(i == nrofshaders - 1) ? s_pass_finalscale.filter : shaders[i+1].filter,
-			0, 0, pass_dst_w, pass_dst_h,
-			nextui_mode ? NULL : gl_chain_mvp,
-			nextui_mode ? 0 : 1,
-			nextui_mode);
+		if (i >= first_pass) {
+			runShaderPass(
+				&shaders[i],
+				(i == 0) ? src_texture : shaders[i - 1].target_texture,
+				orig_texture_src,
+				&shaders[i].target_texture,
+				(i == nrofshaders - 1) ? s_pass_finalscale.filter : shaders[i+1].filter,
+				0, 0, pass_dst_w, pass_dst_h,
+				nextui_mode ? NULL : gl_chain_mvp,
+				nextui_mode ? 0 : 1,
+				nextui_mode);
+		}
 
 		last_w = pass_dst_w;
 		last_h = pass_dst_h;
@@ -599,6 +640,7 @@ void PLAT_run_shader_pipeline(GLuint src_texture, GLuint orig_texture_src,
 		}
 	}
 
+	valid_passes = nrofshaders;
 	GLuint final_src = (nrofshaders > 0) ? shaders[nrofshaders - 1].target_texture : src_texture;
 	// Final scale-to-screen pass: RA gl2_renderchain_render's last block
 	// (gl2.c:1617-1683). InputSize/TextureSize = the last FBO's content /

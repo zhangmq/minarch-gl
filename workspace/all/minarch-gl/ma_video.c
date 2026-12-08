@@ -478,13 +478,20 @@ int MA_HUD_layout(MA_HudItem *items, int max, int dev_w, int dev_h) {
 			perf.cpu_usage, perf.cpu_speed, perf.cpu_temp);
 	hud_text_item(items, &n, max, line[5], x, -y - step, dev_w, dev_h);
 
-	/* GPU stats */
-	PLAT_getGPUUsage();
-	PLAT_getGPUSpeed();
-	PLAT_getGPUTemp();
-	snprintf(line[6], sizeof(line[6]), "%.0f%%/%ihz/%ic",
-			perf.gpu_usage, perf.gpu_speed, perf.gpu_temp);
-	hud_text_item(items, &n, max, line[6], x, -y - 2 * step, dev_w, dev_h);
+	/* GPU stats: sampled at 2 Hz, "-" for values the kernel cannot give. */
+	static uint32_t last_gpu_sample;
+	static char gpu_line[64];
+	uint32_t gpu_now = SDL_GetTicks();
+	if (gpu_now - last_gpu_sample >= 500) {
+		last_gpu_sample = gpu_now;
+		PLAT_getGPUStats();
+		PLAT_getGPUTemp();
+		char usage[8] = "-", speed[16] = "-";
+		if (perf.gpu_usage >= 0) snprintf(usage, sizeof(usage), "%.0f%%", perf.gpu_usage);
+		if (perf.gpu_speed > 0) snprintf(speed, sizeof(speed), "%iMHz", perf.gpu_speed);
+		snprintf(gpu_line, sizeof(gpu_line), "%s/%s/%ic", usage, speed, perf.gpu_temp);
+	}
+	hud_text_item(items, &n, max, gpu_line, x, -y - 2 * step, dev_w, dev_h);
 
 	if (currentshaderpass > 0) {
 		snprintf(line[7], sizeof(line[7]), "%i/%ix%i/%ix%i/%ix%i",
@@ -522,7 +529,7 @@ int PLAT_debug_hud_active(void) {
 	return show_debug && SDL_GetTicks() > 5000;
 }
 
-static void video_refresh_callback_main(const void *data, unsigned width, unsigned height, size_t pitch) {
+static void video_refresh_callback_main(const void *data, unsigned width, unsigned height, size_t pitch, size_t pitch_565) {
 	// return;
 
 	Special_render();
@@ -583,6 +590,7 @@ static void video_refresh_callback_main(const void *data, unsigned width, unsign
 	// PLAT_draw_debug_hud (below) is the single rasterizer both use.
 
 	renderer.src = (void*)data;
+	renderer.src_565_p = (int)pitch_565;
 	renderer.dst = screen->pixels;
 	GFX_blitRenderer(&renderer);
 
@@ -591,6 +599,8 @@ static void video_refresh_callback_main(const void *data, unsigned width, unsign
 }
 
 const void* lastframe = NULL;
+static int retained_565;
+static unsigned sw_frame_w, sw_frame_h;
 static Uint32* rgbaData = NULL;
 static size_t rgbaDataSize = 0;
 
@@ -795,33 +805,59 @@ void video_refresh_callback(const void* data, unsigned width, unsigned height, s
 
 	if (data) sw_video_new++; else sw_video_dupe++;
 
-	// Allocate RGBA buffer if needed
-	if (!rgbaData || rgbaDataSize != width * height) {
-		if (rgbaData) free(rgbaData);
-		rgbaDataSize = width * height;
-		rgbaData = (Uint32*)malloc(rgbaDataSize * sizeof(Uint32));
-		if (!rgbaData) {
-			printf("Failed to allocate memory for RGBA data.\n");
-			return;
-		}
+	/* One allocation holds the RGBA copy followed by a packed RGB565 copy, so
+	 * a core that submits 565 can be uploaded without a CPU conversion: the
+	 * GL upload path takes the packed buffer directly (renderer.src_565_p).
+	 * The RGBA copy is only produced when something actually reads it on the
+	 * CPU (ambient LED sampling), or when the frame is not 565. */
+	size_t pixels = (size_t)width * height;
+	if (!pixels) return; /* no frame: realloc(0) would free the buffer */
+	if (!rgbaData || rgbaDataSize != pixels) {
+		Uint32 *buffer = (Uint32*)realloc(rgbaData, pixels * (sizeof(Uint32) + sizeof(uint16_t)));
+		if (!buffer) return;
+		rgbaData = buffer;
+		rgbaDataSize = pixels;
 	}
+	uint16_t *packed = (uint16_t*)(rgbaData + pixels);
+	const size_t packed_pitch = width * sizeof(*packed);
+	uint16_t *retained = NULL;
+	int can_565 = fmt == RETRO_PIXEL_FORMAT_RGB565 && !ambient_mode &&
+		screen_scaling != SCALE_CROPPED;
+	static int have_frame;
 
-	// Handle NULL data by reusing last frame
-	if (!data) {
-		data = lastframe;
-		if (!data) return;
-	} else {
-		// Convert pixel format to RGBA
-		if (fmt == RETRO_PIXEL_FORMAT_XRGB8888) {
-			convert_xrgb8888_to_rgba(data, rgbaData, width, height, pitch);
+	if (data) {
+		have_frame = 1;
+		sw_frame_w = width;
+		sw_frame_h = height;
+		if (can_565) {
+			if (pitch == packed_pitch) {
+				memcpy(packed, data, pixels * sizeof(*packed));
+			} else {
+				for (unsigned y = 0; y < height; y++)
+					memcpy(packed + (size_t)y * width,
+							(const uint8_t*)data + (size_t)y * pitch, packed_pitch);
+			}
+			data = packed;
+			pitch = packed_pitch;
+			retained = packed;
 		} else {
-			convert_rgb565_to_rgba(data, rgbaData, width, height, pitch);
+			if (fmt == RETRO_PIXEL_FORMAT_XRGB8888) {
+				convert_xrgb8888_to_rgba(data, rgbaData, width, height, pitch);
+			} else {
+				convert_rgb565_to_rgba(data, rgbaData, width, height, pitch);
+			}
+			data = rgbaData;
+			pitch = width * sizeof(Uint32);
 		}
-		
-		data = rgbaData;
-		lastframe = data;
+		renderer.src_dirty = 1;
+		retained_565 = retained != NULL;
+	} else {
+		/* Duplicate: keep whatever is already uploaded.  A 565 frame that was
+		 * retained stays retained; a previous RGBA copy is re-presented. */
+		if (!have_frame || width != sw_frame_w || height != sw_frame_h) return;
+		data = retained_565 ? (const void*)packed : (const void*)rgbaData;
+		pitch = retained_565 ? packed_pitch : width * sizeof(Uint32);
 	}
-	pitch = width * sizeof(Uint32);
 
 	/* Diagnostic: MINARCH_DUMP_AT=<n> writes frame n (counted in video_cb
 	 * calls, the same index the headless harness' YAB_DUMP_AT uses) as PPM so
@@ -833,7 +869,7 @@ void video_refresh_callback(const void* data, unsigned width, unsigned height, s
 			const char *e = getenv("MINARCH_DUMP_AT");
 			dump_at = (e && e[0]) ? atoi(e) : -1;
 		}
-		if (dump_at >= 0 && (int)dump_n == dump_at) {
+		if (dump_at >= 0 && (int)dump_n == dump_at && !retained_565) {
 			char path[128];
 			snprintf(path, sizeof(path), "/mnt/sdcard/mdump-%u.ppm", dump_n);
 			FILE *f = fopen(path, "wb");
@@ -855,7 +891,7 @@ void video_refresh_callback(const void* data, unsigned width, unsigned height, s
 
 	// Set ambient lighting color (if enabled)
 	if (ambient_mode && !fast_forward && data) {
-		GFX_setAmbientColor(data, width, height, pitch, ambient_mode);
+		GFX_setAmbientColor(data, width, height, pitch, 0, ambient_mode);
 	}
 
 
@@ -864,7 +900,8 @@ void video_refresh_callback(const void* data, unsigned width, unsigned height, s
 		if (swprof_on < 0)
 			swprof_on = getenv("MINARCH_VIDEO_PROFILE") ? 1 : 0;
 		uint64_t t0 = swprof_on ? swprof_now() : 0;
-		video_refresh_callback_main(data, width, height, pitch);
+		video_refresh_callback_main(data, width, height, pitch,
+				retained_565 ? packed_pitch : 0);
 		if (swprof_on) {
 			uint64_t t1 = swprof_now();
 			swprof_sum_ns += t1 - t0;

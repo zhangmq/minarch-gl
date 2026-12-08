@@ -1,5 +1,6 @@
 #include "defines.h"
 #include "api.h"
+#include "cubic_resampler.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -169,11 +170,16 @@ static inline uint32_t UintMult(uint32_t color, uint32_t modulate_rgba)
 }
 
 ///////////////////////////////
+// Sentinel for our own Catmull-Rom cubic interpolation (cubic_resampler.c),
+// not a libsamplerate SRC_* converter type. Negative so it cannot collide
+// with libsamplerate's non-negative enum values.
+#define SND_QUALITY_CUBIC -1
 static int qualityLevels[] = {
-	3,
-	4,
-	2,
-	1};
+	SRC_ZERO_ORDER_HOLD,
+	SRC_LINEAR,
+	SND_QUALITY_CUBIC, // our own cubic interpolation (not from libsamplerate)
+	SRC_SINC_FASTEST,
+	SRC_SINC_MEDIUM_QUALITY};
 static struct PWR_Context
 {
 	int initialized;
@@ -379,14 +385,10 @@ FALLBACK_IMPLEMENTATION void PLAT_getGPUTemp()
 	perf.gpu_temp = 0;
 }
 
-FALLBACK_IMPLEMENTATION void PLAT_getGPUSpeed()
+FALLBACK_IMPLEMENTATION void PLAT_getGPUStats(void)
 {
 	perf.gpu_speed = 0;
-}
-
-FALLBACK_IMPLEMENTATION void PLAT_getGPUUsage()
-{
-	perf.gpu_usage = 0.0;
+	perf.gpu_usage = -1;
 }
 
 int GFX_loadSystemFont(const char *fontPath)
@@ -743,10 +745,25 @@ uint32_t GFX_extract_average_color(const void *data, unsigned width, unsigned he
 	return average_color;
 }
 
-void GFX_setAmbientColor(const void *data, unsigned width, unsigned height, size_t pitch, int mode)
+void GFX_setAmbientColor(const void *data, unsigned width, unsigned height, size_t pitch, int is_rgb565, int mode)
 {
 	if (mode == 0)
 		return;
+
+	/* This frontend always hands us ARGB8888 (generic_video converts the
+	 * core's RGB565 frames before the present); the parameter exists for
+	 * the upstream interface. */
+	(void)is_rgb565;
+
+	/* Sample at ~15 Hz like upstream: the LED update is the expensive part
+	 * and per-frame sampling bought nothing. */
+	static uint32_t last_sample_ms = 0;
+	static int last_mode = 0;
+	uint32_t now = SDL_GetTicks();
+	if (mode == last_mode && now - last_sample_ms < 66)
+		return;
+	last_sample_ms = now;
+	last_mode = mode;
 
 	uint32_t dominant_color = GFX_extract_average_color(data, width, height, pitch);
 
@@ -2800,9 +2817,21 @@ ResampledFrames resample_audio(const SND_Frame *input_frames,
 
 	double final_ratio = ((double)output_sample_rate / input_sample_rate) * ratio;
 
-	if (!src_state || resetSrcState)
+	if (resetSrcState)
 	{
 		resetSrcState = 0;
+		if (src_state)
+			src_delete(src_state);
+		src_state = NULL;
+		cubic_resampler_reset();
+	}
+
+	if (soundQuality == SND_QUALITY_CUBIC)
+		return cubic_resampler_process(input_frames, input_frame_count,
+				input_sample_rate, output_sample_rate, final_ratio);
+
+	if (!src_state)
+	{
 		src_state = src_new(soundQuality, 2, &error);
 		if (src_state == NULL)
 		{
@@ -2887,6 +2916,7 @@ ResampledFrames resample_audio(const SND_Frame *input_frames,
 
 	ResampledFrames resampled;
 	resampled.frames = output_frames;
+	resampled.input_used = input_frame_count;
 	resampled.frame_count = output_frame_count;
 
 	return resampled;

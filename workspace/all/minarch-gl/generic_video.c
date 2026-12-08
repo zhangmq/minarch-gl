@@ -411,6 +411,9 @@ void loadShaderPragmas(ShaderProgram *shader, const char *shaderSource) {
 }
 
 ShaderParam* PLAT_getShaderPragmas(int i) {
+    /* A caller is about to change a pragma value: the leading pass output
+     * may no longer match what the shader would draw on a duplicate frame. */
+    PLAT_chain_invalidate_passes();
     return shaders[i].program->pragmas;
 }
 
@@ -463,6 +466,7 @@ void init_shader_program(ShaderProgram * shader, const char * path, const char *
 		shader->u_texelSize = glGetUniformLocation(shader->shader_p, "texelSize");
 		shader->u_MVP = glGetUniformLocation(shader->shader_p, "MVPMatrix");
 		shader->u_FinalViewportSize = glGetUniformLocation(shader->shader_p, "FinalViewportSize");
+		shader->attribs_cached = 0;
 		for (int i = 0; i < shader->num_pragmas; ++i) {
 			shader->pragmas[i].uniformLocation = glGetUniformLocation(shader->shader_p, shader->pragmas[i].name);
 			shader->pragmas[i].value = shader->pragmas[i].def;
@@ -844,7 +848,10 @@ static void clearVideo(void) {
 	for (int i=0; i<3; i++) ui_present(vid.screen);
 }
 
+static void stopFramePrep(void);
+
 void PLAT_quitVideo(void) {
+	stopFramePrep();
 	clearVideo();
 
 	// Make sure the GL context is current before tearing down GL objects.
@@ -975,6 +982,18 @@ static void rgb565_to_rgb888(uint32_t rgb565, uint8_t *r, uint8_t *g, uint8_t *b
 static char* effect_path;
 static int effectUpdated = 0;
 static pthread_mutex_t video_prep_mutex = PTHREAD_MUTEX_INITIALIZER;
+/* Upstream #73 (9417fd3): the prep thread sleeps until a setter asks for
+ * work, instead of polling every 120 ms. */
+static pthread_cond_t video_prep_cond = PTHREAD_COND_INITIALIZER;
+static int video_prep_requested = 0;
+static int video_prep_stop = 0;
+
+static void wakeFramePrep(void) {
+	pthread_mutex_lock(&video_prep_mutex);
+	video_prep_requested = 1;
+	pthread_cond_signal(&video_prep_cond);
+	pthread_mutex_unlock(&video_prep_mutex);
+}
 
 static void updateEffect(void) {
 	// Read effect state with mutex protection
@@ -1082,6 +1101,7 @@ void PLAT_setOverlay(const char* filename, const char* tag) {
 	pthread_mutex_lock(&video_prep_mutex);
 	overlayUpdated=1;
 	pthread_mutex_unlock(&video_prep_mutex);
+	wakeFramePrep();
 
     if (!filename || strcmp(filename, "") == 0 || strcmp(filename, "None") == 0) {
 		overlay_path = strdup("");
@@ -1210,11 +1230,13 @@ void PLAT_setEffect(int next_type) {
 	pthread_mutex_lock(&video_prep_mutex);
 	effect.next_type = next_type;
 	pthread_mutex_unlock(&video_prep_mutex);
+	wakeFramePrep();
 }
 void PLAT_setEffectColor(int next_color) {
 	pthread_mutex_lock(&video_prep_mutex);
 	effect.next_color = next_color;
 	pthread_mutex_unlock(&video_prep_mutex);
+	wakeFramePrep();
 }
 void PLAT_vsync(int remaining) {
 	if (remaining>0) SDL_Delay(remaining);
@@ -1287,6 +1309,14 @@ static FramePreparation frame_prep = {0};
 
 int prepareFrameThread(void *data) {
     while (1) {
+		int stop;
+		pthread_mutex_lock(&video_prep_mutex);
+		while (!video_prep_requested && !video_prep_stop)
+			pthread_cond_wait(&video_prep_cond, &video_prep_mutex);
+		video_prep_requested = 0;
+		stop = video_prep_stop;
+		pthread_mutex_unlock(&video_prep_mutex);
+		if (stop) break;
 		updateEffect();
 
 		// Check effectUpdated flag with mutex
@@ -1361,12 +1391,22 @@ int prepareFrameThread(void *data) {
 			}
         }
 
-        SDL_Delay(120);
     }
     return 0;
 }
 
 static SDL_Thread *prepare_thread = NULL;
+
+static void stopFramePrep(void) {
+	pthread_mutex_lock(&video_prep_mutex);
+	video_prep_stop = 1;
+	pthread_cond_signal(&video_prep_cond);
+	pthread_mutex_unlock(&video_prep_mutex);
+	if (prepare_thread) {
+		SDL_WaitThread(prepare_thread, NULL);
+		prepare_thread = NULL;
+	}
+}
 
 // Effect/overlay GL textures + bookkeeping. Shared state between the two
 // present paths (software PLAT_GL_Swap and the hw-render quad path) -- the
@@ -1657,6 +1697,10 @@ static void overlay_pass_src(int w, int h) {
 // from whichever path first needs it.
 static void ensure_prepare_thread(void) {
 	if (prepare_thread == NULL) {
+		pthread_mutex_lock(&video_prep_mutex);
+		video_prep_stop = 0;
+		video_prep_requested = 1;
+		pthread_mutex_unlock(&video_prep_mutex);
 		prepare_thread = SDL_CreateThread(prepareFrameThread, "PrepareFrameThread", NULL);
 		if (prepare_thread == NULL) {
 			LOG_error("Error creating background thread: %s\n", SDL_GetError());
@@ -1864,6 +1908,7 @@ void PLAT_composite_overlays(int effect_x, int effect_y, unsigned int pipeline_s
 // driver, which is precisely the kind of reliance this removes.
 // ---------------------------------------------------------------------------
 static GLuint sw_present_tex = 0;
+static int sw_present_new = 1;
 static int sw_present_w = 0, sw_present_h = 0;
 static int sw_present_dx = 0, sw_present_dy = 0, sw_present_dw = 0, sw_present_dh = 0;
 
@@ -1872,7 +1917,7 @@ static void sw_present_draw(void) {
 	PLAT_run_shader_pipeline(sw_present_tex, sw_present_tex,
 			sw_present_w, sw_present_h, 0,
 			sw_present_dx, sw_present_dy, sw_present_dw, sw_present_dh,
-			(float)sw_present_w, (float)sw_present_h, 0, 1);
+			(float)sw_present_w, (float)sw_present_h, 0, 1, sw_present_new);
 
 	if (effect_tex || overlay_tex || notif.tex || PLAT_debug_hud_active()) {
 		// Game draw is done; composite the overlays through the ONE shared
@@ -1935,12 +1980,27 @@ void PLAT_GL_Swap() {
 
 	static int overlayload = 0;
 
-	static GLuint src_texture = 0;
+	/* Two source textures, alternating every upload (upstream #73's
+	 * ping-pong): the shader chain of the previous frame may still be
+	 * sampling the current one while the CPU uploads the next. */
+	static GLuint sw_src_tex[2] = {0, 0};
+	static struct { int w, h; GLenum format; } sw_src_store[2] = {{0,0,0},{0,0,0}};
+	static int sw_src_slot = -1;
+	static GLenum src_format_last = 0;
 	static int src_w_last = 0, src_h_last = 0;
 	static int last_w = 0, last_h = 0;
 
 	if (shaderResetRequested) {
-		if (orig_texture) { glDeleteTextures(1, &orig_texture); orig_texture = 0; }
+		for (int i = 0; i < 2; i++) {
+			if (sw_src_tex[i]) { glDeleteTextures(1, &sw_src_tex[i]); sw_src_tex[i] = 0; }
+			sw_src_store[i].w = sw_src_store[i].h = 0;
+			sw_src_store[i].format = 0;
+		}
+		sw_src_slot = -1;
+		src_format_last = 0;
+		orig_texture = 0;
+		sw_present_tex = 0;
+		sw_present_new = 1;
 		src_w_last = src_h_last = 0;
 		last_w = last_h = 0;
 		if (effect_tex) {
@@ -1972,31 +2032,73 @@ void PLAT_GL_Swap() {
 	// polled by the hw-render present path).
 	update_effect_overlay_textures();
 
-	if (!orig_texture || reloadShaderTextures) {
-        // if (orig_texture) {
-        //     glDeleteTextures(1, &orig_texture);
-        //     orig_texture = 0;
-        // }
-		if (orig_texture==0)
-			glGenTextures(1, &orig_texture);
-        glBindTexture(GL_TEXTURE_2D, orig_texture);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, nrofshaders > 0 ? shaders[0].filter : s_pass_finalscale.filter);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, nrofshaders > 0 ? shaders[0].filter : s_pass_finalscale.filter);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    /* Direct upload: a core that submits RGB565 is handed to GL as packed
+     * 565 (ma_video keeps a tightly packed copy and sets src_565_p), so no
+     * CPU conversion is needed.  The upload is skipped entirely when the
+     * frame is a duplicate (src_dirty == 0) -- the current texture still
+     * holds it.  Each upload goes to the other texture of the pair. */
+    int is_565 = vid.blit->src_565_p != 0;
+    GLenum src_format = is_565 ? GL_RGB : GL_RGBA;
+    GLenum src_type   = is_565 ? GL_UNSIGNED_SHORT_5_6_5 : GL_UNSIGNED_BYTE;
+    int dims_changed = vid.blit->src_w != src_w_last ||
+                       vid.blit->src_h != src_h_last ||
+                       src_format != src_format_last;
+    int upload = vid.blit->src && (vid.blit->src_dirty || reloadShaderTextures ||
+                                   dims_changed || sw_src_slot < 0);
+
+    if (reloadShaderTextures && sw_src_tex[0]) {
+        GLint filter = nrofshaders > 0 ? shaders[0].filter : s_pass_finalscale.filter;
+        for (int i = 0; i < 2; i++) {
+            glBindTexture(GL_TEXTURE_2D, sw_src_tex[i]);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        }
     }
 
-    glBindTexture(GL_TEXTURE_2D, orig_texture);
-    if (vid.blit->src_w != src_w_last || vid.blit->src_h != src_h_last || reloadShaderTextures) {
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, vid.blit->src_w, vid.blit->src_h, 0, GL_RGBA, GL_UNSIGNED_BYTE, vid.blit->src);
+    if (!sw_src_tex[0]) {
+        glGenTextures(2, sw_src_tex);
+        for (int i = 0; i < 2; i++) {
+            glBindTexture(GL_TEXTURE_2D, sw_src_tex[i]);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, nrofshaders > 0 ? shaders[0].filter : s_pass_finalscale.filter);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, nrofshaders > 0 ? shaders[0].filter : s_pass_finalscale.filter);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        }
+    }
+
+    sw_present_new = upload ? 1 : 0;
+    if (upload) {
+        int slot = (sw_src_slot == 0) ? 1 : 0;
+        GLuint tex = sw_src_tex[slot];
+        int need_image = reloadShaderTextures ||
+                         sw_src_store[slot].w != (int)vid.blit->src_w ||
+                         sw_src_store[slot].h != (int)vid.blit->src_h ||
+                         sw_src_store[slot].format != src_format;
+        if (is_565) glPixelStorei(GL_UNPACK_ALIGNMENT, 2);
+        glBindTexture(GL_TEXTURE_2D, tex);
+        if (need_image) {
+            glTexImage2D(GL_TEXTURE_2D, 0, src_format, vid.blit->src_w, vid.blit->src_h, 0,
+                         src_format, src_type, vid.blit->src);
+            sw_src_store[slot].w = vid.blit->src_w;
+            sw_src_store[slot].h = vid.blit->src_h;
+            sw_src_store[slot].format = src_format;
+        } else {
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, vid.blit->src_w, vid.blit->src_h,
+                            src_format, src_type, vid.blit->src);
+        }
+        if (is_565) glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+        orig_texture = tex;
+        sw_src_slot = slot;
         src_w_last = vid.blit->src_w;
         src_h_last = vid.blit->src_h;
+        src_format_last = src_format;
         orig_w = vid.blit->src_w;
         orig_h = vid.blit->src_h;
         origtex_w = vid.blit->src_w;
         origtex_h = vid.blit->src_h;
-    } else {
-        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, vid.blit->src_w, vid.blit->src_h, GL_RGBA, GL_UNSIGNED_BYTE, vid.blit->src);
+        vid.blit->src_dirty = 0;
     }
 
     last_w = vid.blit->src_w;

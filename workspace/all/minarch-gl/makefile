@@ -37,6 +37,7 @@ UPSTREAM_SOURCE = minarch.c ma_cheats.c ma_rewind.c ma_audio.c ma_input.c \
 	ma_environment.c ma_config.c ma_menu.c ma_runframe.c \
 	../common/utils.c ../common/config.c api.c \
 	../common/notification.c ../../$(PLATFORM)/platform/platform.c \
+	../common/cubic_resampler.c \
 	../common/http.c ../common/ra_badges.c ../common/ra_offline.c \
 	../common/ra_sync.c ../common/ra_event_queue.c ra_integration.c chd_reader.c \
 	glslp.c ma_chain.c ma_gl.c ma_present.c ma_pace.c ma_preset.c ma_perf.c

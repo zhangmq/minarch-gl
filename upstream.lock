@@ -6,10 +6,10 @@
 
 # NextUI base tree (frontend sources live at workspace/all/minarch; our overlay
 # is assembled on top of this tree -- see tools/build.sh).
-BASE_REPO=LoveRetro/NextUI
-BASE_REF=main
-BASE_SHA=5291344b3aceae5fa197437a70824afb41e2d338
-BASE_DATE=2026-10-20T22:03:58Z
+BASE_REPO=pvaibhav/NextUI
+BASE_REF=pvaibhav
+BASE_SHA=593066ed005301b488037b78a78318c0b1e6dd33
+BASE_DATE=2026-11-22T18:46:48Z
 
 # Cross toolchain, pinned by digest: a floating tag rebuilds differently next
 # month and the elf md5 / behaviour baseline stops meaning anything.

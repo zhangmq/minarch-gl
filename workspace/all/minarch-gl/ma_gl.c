@@ -951,17 +951,18 @@ static unsigned ma_gl_present_w = 0, ma_gl_present_h = 0;
 
 
 
-static void ma_gl_present_quad(unsigned width, unsigned height);
+static void ma_gl_present_quad(unsigned width, unsigned height, int src_new);
 
 // Re-draw the last presented frame (game + chain + overlays) into whatever
 // framebuffer is bound -- the default one, or the capture target while
 // PLAT_GL_screenCapture replays it.
 void MA_GL_present_draw(void) {
 	if (!ma_gl_present_w || !ma_gl_present_h) return;
-	ma_gl_present_quad(ma_gl_present_w, ma_gl_present_h);
+	/* Replay of the last presented frame: the chain outputs are still valid. */
+	ma_gl_present_quad(ma_gl_present_w, ma_gl_present_h, 0);
 }
 
-static void ma_gl_present_quad(unsigned width, unsigned height) {
+static void ma_gl_present_quad(unsigned width, unsigned height, int src_new) {
 	if (!ma_gl_present_prog && !ma_gl_present_init())
 		return;
 
@@ -1074,7 +1075,7 @@ static void ma_gl_present_quad(unsigned width, unsigned height) {
 					ma_gl_chain_w, ma_gl_chain_h, 1,
 					dst_x, dst_y, dst_w, dst_h,
 					(float)ma_gl_chain_w, (float)ma_gl_chain_h,
-					0, 1);
+					0, 1, src_new);
 		}
 	} else {
 		glUseProgram(ma_gl_present_prog);
@@ -1319,7 +1320,7 @@ void MA_GL_video_refresh(const void *data, unsigned width, unsigned height, size
 			SDL_GL_MakeCurrent(dwin, dctx);
 			if (show_debug) GFX_frame_stats_display_only(core.fps);
 			if (ma_gl_present_w && ma_gl_present_h)
-				ma_gl_present_quad(ma_gl_present_w, ma_gl_present_h);
+				ma_gl_present_quad(ma_gl_present_w, ma_gl_present_h, 0);
 			MA_present_frame();
 		}
 		// RA counts every video_cb, dupes included (video_driver.c:6011),
@@ -1348,7 +1349,7 @@ void MA_GL_video_refresh(const void *data, unsigned width, unsigned height, size
 	// overlay composite (generic_video.c PLAT_composite_overlays), which
 	// ma_gl_present_quad already ran, so the hw-render HUD is produced by the
 	// same code, at the same point, as the software path's.
-	ma_gl_present_quad(width, height);
+	ma_gl_present_quad(width, height, 1);
 
 	{
 		uint64_t us = (SDL_GetPerformanceCounter() - mg_t0) * 1000000ull / (mg_freq ? mg_freq : 1);

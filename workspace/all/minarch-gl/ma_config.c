@@ -13,7 +13,9 @@
  *   0 Classic -- minarch's own model: the frame timer sets the rate, and the
  *               audio write drops the samples that do not fit (api.c,
  *               SND_batchSamples break-on-full; the 60%/99% pause thresholds
- *               stay active).
+ *               stay active).  pvaibhav's per-frame pending batching applies
+ *               here (ma_audio.c Audio_flush); the Audio mode below keeps its
+ *               original direct write.
  *   1 Audio   -- RetroArch's model: the audio write blocks on a full ring, so
  *               the sound device's drain rate sets the rate and MA_pace_frame()
  *               adds no timer on top (api.c block_on_full + ma_audio.c).
@@ -451,7 +453,7 @@ static void Config_readOptionsString(char* cfg) {
 		int device = strtol(gamepad_values[gamepad_type], NULL, 0);
 		core.set_controller_port_device(0, device);
 	}
-	for (int i=0; config.core.options[i].key; i++) {
+	for (int i=0; i<config.core.count; i++) {
 		Option* option = &config.core.options[i];
 		// LOG_info("%s\n",option->key);
 		if (!Config_getValue(cfg, option->key, value, &option->lock)) continue;
@@ -632,9 +634,12 @@ void Config_load(void) {
 	config.loaded = override ? CONFIG_GAME : CONFIG_CONSOLE;
 }
 void Config_free(void) {
-	if (config.system_cfg) free(config.system_cfg);
-	if (config.default_cfg) free(config.default_cfg);
-	if (config.user_cfg) free(config.user_cfg);
+	free(config.system_cfg);
+	free(config.default_cfg);
+	free(config.user_cfg);
+	config.system_cfg = NULL;
+	config.default_cfg = NULL;
+	config.user_cfg = NULL;
 }
 void Config_readOptions(void) {
 	Config_readOptionsString(config.system_cfg);
@@ -667,7 +672,7 @@ void Config_write(int override) {
 			fprintf(file, "%s = %s\n", option->key, option->values[option->value]);
 		}
 	}
-	for (int i=0; config.core.options[i].key; i++) {
+	for (int i=0; i<config.core.count; i++) {
 		Option* option = &config.core.options[i];
 		fprintf(file, "%s = %s\n", option->key, option->values[option->value]);
 	}
@@ -733,7 +738,7 @@ void Config_restore(void) {
 		option->value = option->default_value;
 		Config_syncFrontend(option->key, option->value);
 	}
-	for (int i=0; config.core.options[i].key; i++) {
+	for (int i=0; i<config.core.count; i++) {
 		Option* option = &config.core.options[i];
 		option->value = option->default_value;
 	}
@@ -1005,6 +1010,7 @@ static char* resample_labels[] = {
 	"Low",
 	"Medium",
 	"High",
+	"Very High",
 	"Max",
 	NULL
 };
@@ -1446,7 +1452,7 @@ struct Config config = {
 				.desc	= "Resampling quality higher takes more CPU",
 				.default_value = 2,
 				.value = 2,
-				.count = 4,
+				.count = 5,
 				.values = resample_labels,
 				.labels = resample_labels,
 			},
@@ -1636,9 +1642,6 @@ struct Config config = {
 	},
 	.core = { // (OptionList)
 		.count = 0,
-		.options = (Option[]){
-			{NULL},
-		},
 	},
 	.shaders = { // (OptionList)
 		.count = 18,

@@ -27,6 +27,11 @@ typedef struct ShaderProgram {
 	GLint u_texelSize;
 	GLint u_MVP;
 	GLint u_FinalViewportSize;
+	/* Cached attrib locations: like the uniforms above, queried once per
+	 * linked program instead of on every pass. */
+	int attribs_cached;
+	GLint a_VertexCoord;
+	GLint a_TexCoord;
 	
 	ShaderParam *pragmas;  // Dynamic array of parsed pragma parameters
 	int num_pragmas;       // Count of valid pragma parameters
@@ -88,5 +93,8 @@ void PLAT_gl_unpack_reset(void);
 // was presented, instead of an undefined post-swap window readback.
 void PLAT_chain_set_present_target(GLuint fbo);
 GLuint PLAT_chain_present_target(void);
+
+// Invalidate the pass-reuse cache (shader pragma/value change).
+void PLAT_chain_invalidate_passes(void);
 
 #endif

@@ -63,12 +63,12 @@ def run(cmd, **kw):
     return subprocess.run(cmd, capture_output=True, text=True, **kw)
 
 
-def resolve_ref(ref):
+def resolve_ref(ref, repo):
     """Resolve a branch name to a SHA without cloning."""
     if re.fullmatch(r"[0-9a-f]{7,40}", ref):
         return ref
     branch = ref.split("/")[-1]
-    out = run(["git", "ls-remote", "https://github.com/LoveRetro/NextUI.git",
+    out = run(["git", "ls-remote", f"https://github.com/{repo}.git",
                f"refs/heads/{branch}"])
     if out.returncode != 0:
         sys.exit(f"error: cannot resolve {ref}: {out.stderr.strip()}")
@@ -133,7 +133,7 @@ def read(path):
 
 def cmd_check(args, write=False):
     lock = load_lock()
-    target = resolve_ref(args.to or lock["BASE_REF"])
+    target = resolve_ref(args.to or lock["BASE_REF"], lock["BASE_REPO"])
     print(f"base {lock['BASE_SHA'][:7]} ({lock['BASE_DATE'][:10]}) -> {target[:7]}")
 
     base = base_tree(lock["BASE_SHA"])
@@ -181,9 +181,9 @@ def cmd_check(args, write=False):
 
 
 def cmd_pin(args):
-    sha = resolve_ref(args.ref)
-    base_tree(sha)
     lock = load_lock()
+    sha = resolve_ref(args.ref, lock["BASE_REPO"])
+    base_tree(sha)
     text = open(LOCK).read()
     text = re.sub(r"^BASE_SHA=.*$", f"BASE_SHA={sha}", text, flags=re.M)
     text = re.sub(r"^BASE_REF=.*$", f"BASE_REF={args.ref}", text, flags=re.M)
