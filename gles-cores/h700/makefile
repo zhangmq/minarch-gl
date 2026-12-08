@@ -86,7 +86,7 @@ mupen64plus_next_SUBMODULES =
 # (see .docs/FEEDBACK-YABA-BUILD-20261118.md).
 yabasanshiro_REPO = https://github.com/zhangmq/yabasanshiro-pirry
 yabasanshiro_BRANCH = h700-libretro
-yabasanshiro_HASH = fb66925f5662489b96363d8f7e0b5a766e4176bb
+yabasanshiro_HASH = b0990f86bfebff524c151acca92944eb8f2c31f4
 yabasanshiro_BUILD_PATH = yabasanshiro
 yabasanshiro_CORE = build-h700/yabasanshiro_libretro.so
 # musashi's generated m68k sources (m68kops.c / m68kop*.c) are a pure function
@@ -174,9 +174,10 @@ swanstation_SUBMODULES =
 # and updates them before the template runs.  The platform is arm64-gles, not
 # the template's h700: PPSSPP's Makefile only knows its own platform names.
 #
-# The four build fixes live in patches/ppsspp.patch: no X11/Vulkan define,
-# the gcc 8.3 copysign ICE workaround, the IndependentTask CTAD replacement,
-# the libpng arm64 NEON sources and the TransformUnit -O1 override.
+# The build fixes live in patches/ppsspp.patch: no X11/Vulkan define, the
+# gcc 8.3 copysign ICE workaround, the IndependentTask CTAD replacement and the
+# TransformUnit -O1 override.  (The former libpng NEON source addition is gone:
+# upstream 5371a010 sets -DPNG_ARM_NEON_OPT=0 for arm64 itself.)
 #
 # glshim is a link-time-only shim: the H700 sysroot has libEGL/libGLESv2
 # stubs, but the vendor entry points are all in libmali.so.0.  The symlinks
@@ -184,7 +185,7 @@ swanstation_SUBMODULES =
 # provides the symbols (DT_NEEDED is libmali.so.0).  -lstdc++fs is for the
 # armips <filesystem> use under gcc 8.
 ppsspp_REPO = https://github.com/hrydgard/ppsspp
-ppsspp_HASH = b912959097096b5fb3fb10cd5e01f8d20e981c14
+ppsspp_HASH = 5371a0106a9325aa05975156279134270696fc98
 ppsspp_BUILD_PATH = ppsspp/libretro
 ppsspp_CORE = ppsspp_libretro.so
 # Only the submodules the libretro build actually reads.  A blank value would
@@ -222,7 +223,7 @@ ppsspp_MAKE = mkdir -p ../glshim && \
 # through the register unions; the patch takes the address of the plain
 # register word instead, which is the same address.
 flycastrophe_REPO = https://github.com/Helaas/Flycastrophe
-flycastrophe_HASH = 8981ec53c6bc3bef47f75826a69299aaf762520f
+flycastrophe_HASH = 61993940663b48b0367fa481515d39be49ca319d
 # Exactly the four submodules a GLES libretro build reads (their CI's list).
 # The template updates non-recursively, so MAKE re-runs tinygettext recursively
 # for its external/tinycmmc; libchdr's deps/{zlib,zstd,lzma} are plain

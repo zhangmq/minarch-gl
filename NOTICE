@@ -17,13 +17,13 @@ Bundled cores (GPLv2/GPLv3, shipped as separate .so files inside each pak)
   mupen64plus-next   https://github.com/libretro/mupen64plus-libretro-nx
                      @ 8623e490a8773fcb6c10f424cebbdb0ac44e88ea
   yabasanshiro       https://github.com/zhangmq/yabasanshiro-pirry
-                     @ fb66925f5662489b96363d8f7e0b5a766e4176bb (branch h700-libretro)
+                     @ b0990f86bfebff524c151acca92944eb8f2c31f4 (branch h700-libretro)
   swanstation        https://github.com/libretro/swanstation
                      @ 631f0fb31b809e0f889d7c551fe695788e39c1d3 (GPLv3)
   ppsspp             https://github.com/hrydgard/ppsspp
-                     @ b912959097096b5fb3fb10cd5e01f8d20e981c14 (GPLv2)
+                     @ 5371a0106a9325aa05975156279134270696fc98 (GPLv2)
   flycastrophe       https://github.com/Helaas/Flycastrophe
-                     @ 8981ec53c6bc3bef47f75826a69299aaf762520f (GPLv2,
+                     @ 61993940663b48b0367fa481515d39be49ca319d (GPLv2,
                      Flycast plus Deadcast's speed changes)
   Each pak ships the full licence text of its core next to it as
   LICENSE-<core>; the pins above are the sources those binaries were built
